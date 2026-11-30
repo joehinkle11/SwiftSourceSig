@@ -491,3 +491,106 @@ extension String {
         
         """)
 }
+
+// MARK: - Failing loudly
+
+private let oneSection = """
+    // @manual-section-start a
+    keepMe()
+    // @manual-section-end a
+    """
+
+private func message(_ body: () throws(SwiftSourceSigError) -> Void) -> String? {
+    do {
+        try body()
+        return nil
+    } catch {
+        return error.message
+    }
+}
+
+@Test func `an orphaned manual section throws and names every section`() throws {
+    let previous = oneSection + "\n" + oneSection.replacing("section-start a", with: "section-start b")
+        .replacing("section-end a", with: "section-end b")
+    let thrown = message { () throws(SwiftSourceSigError) in
+        _ = try SwiftSourceSig.signFile("code()", previousState: previous)
+    }
+    #expect(thrown?.hasSuffix("'a', 'b'") == true)
+    let signed = try SwiftSourceSig.signFile(
+        "code()", previousState: previous, allowing: .orphanedManualSections)
+    #expect(!signed.contains("keepMe"))
+}
+
+@Test func `named manual sections can be removed, and nothing else`() throws {
+    let signed = try SwiftSourceSig.signFile(
+        "code()", previousState: oneSection, removingManualSections: ["a"])
+    #expect(!signed.contains("keepMe"))
+    #expect(throws: SwiftSourceSigError.self) {
+        try SwiftSourceSig.signFile(
+            "code()", previousState: oneSection, removingManualSections: ["a", "unknown"])
+    }
+    #expect(throws: SwiftSourceSigError.self) {
+        try SwiftSourceSig.signFile(
+            "@manual-section-placeholder a", previousState: oneSection, removingManualSections: ["a"])
+    }
+}
+
+@Test func `duplicate manual sections throw`() throws {
+    let placeholders = "@manual-section-placeholder a\n@manual-section-placeholder a"
+    let previous = oneSection + "\n" + oneSection.replacing("keepMe", with: "second")
+    #expect(throws: SwiftSourceSigError.self) { try SwiftSourceSig.signFile(placeholders) }
+    #expect(throws: SwiftSourceSigError.self) {
+        try SwiftSourceSig.signFile("@manual-section-placeholder a", previousState: previous)
+    }
+    #expect(throws: SwiftSourceSigError.self) { try SwiftSourceSig.validate(previous) }
+    let signed = try SwiftSourceSig.signFile(
+        "@manual-section-placeholder a", previousState: previous, allowing: .duplicateManualSections)
+    #expect(signed.contains("keepMe") && !signed.contains("second"))
+}
+
+@Test func `replacing manual content throws`() throws {
+    let changed = oneSection.replacing("keepMe", with: "changed")
+    #expect(throws: SwiftSourceSigError.self) {
+        try SwiftSourceSig.signFile(changed, previousState: oneSection)
+    }
+    let signed = try SwiftSourceSig.signFile(
+        changed, previousState: oneSection, allowing: .replacedManualSections)
+    #expect(signed.contains("changed"))
+    _ = try SwiftSourceSig.signFile(oneSection, previousState: oneSection)
+}
+
+@Test(arguments: [
+    "// @manual-section-start a\ncode()",
+    "// @generated-section-start abc\ncode()",
+    "// @manual-section-start a\n// @manual-section-end b",
+    "// @manual-section-start a\n// @manual-section-start b\n// @manual-section-end b\n// @manual-section-end a",
+    "// @manual-section-end a",
+    "// @generated-section-end abc",
+    "// @manual-section-begin a\n// @manual-section-end a",
+    "// @manual-section-start",
+    "@manual-section-placeholder",
+])
+func `malformed markers throw`(code: String) throws {
+    #expect(throws: SwiftSourceSigError.self) { try SwiftSourceSig.signFile(code) }
+    #expect(throws: SwiftSourceSigError.self) { try SwiftSourceSig.validate(code) }
+    #expect(throws: SwiftSourceSigError.self) {
+        try SwiftSourceSig.signFile("code()", previousState: code)
+    }
+    _ = try SwiftSourceSig.signFile(code, allowing: .malformedMarkers)
+}
+
+@Test func `a missing end marker reports its line`() {
+    do {
+        try SwiftSourceSig.validate(oneSection + "\n\n// @manual-section-start b\ncode()")
+        Issue.record("validate did not throw")
+    } catch {
+        #expect(error.lineOfCodeStart == 5)
+    }
+}
+
+@Test func `validate rejects code outside sections and unfilled placeholders`() throws {
+    for code in ["tampered()", "@manual-section-placeholder a"] {
+        #expect(throws: SwiftSourceSigError.self) { try SwiftSourceSig.validate(code) }
+        try SwiftSourceSig.validate(code, allowing: .unsignedCode)
+    }
+}
