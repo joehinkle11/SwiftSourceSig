@@ -22,30 +22,86 @@ public enum SwiftSourceSig {
             """
     }
     
-    @available(iOS 13.0, macOS 10.15, watchOS 6.0, tvOS 13.0, *)
-    public static func signFile(_ code: String, previousState: String? = nil) throws(SwiftSourceSigError) -> String {
-        let parsed = try ParsedCode(code: code)
-        let saved: ParsedCode = if let previousState {
-            try ParsedCode(code: previousState)
-        } else {
-            ParsedCode(sections: [])
+    /// Failures that a caller accepts instead of having them thrown.
+    ///
+    /// Nothing is allowed by default. Allowing a failure restores the behavior described on it.
+    public struct AllowedFailures: OptionSet, Sendable {
+        public let rawValue: Int
+
+        public init(rawValue: Int) {
+            self.rawValue = rawValue
         }
-        let synthesized = parsed.signAndSynthesize(with: saved)
-        return try synthesized.toString()
+
+        /// Manual sections of `previousState` that the new code doesn't contain are dropped.
+        public static let orphanedManualSections = AllowedFailures(rawValue: 1 << 0)
+        /// The first of several manual sections with the same name is used.
+        public static let duplicateManualSections = AllowedFailures(rawValue: 1 << 1)
+        /// A manual section written out in the new code replaces different content in `previousState`.
+        public static let replacedManualSections = AllowedFailures(rawValue: 1 << 2)
+        /// A section without an end marker runs to the end of the file. Markers that are nested, stray,
+        /// misspelled or unnamed are treated as ordinary code.
+        public static let malformedMarkers = AllowedFailures(rawValue: 1 << 3)
+        /// Text outside all sections, and unfilled placeholders, pass validation.
+        public static let unsignedCode = AllowedFailures(rawValue: 1 << 4)
+
+        public static let all: AllowedFailures = [
+            .orphanedManualSections, .duplicateManualSections, .replacedManualSections,
+            .malformedMarkers, .unsignedCode,
+        ]
     }
 
+    /// Signs `code`, filling its manual placeholders from `previousState`.
+    ///
+    /// Throws rather than lose a manual section. To remove sections on purpose, name each one in
+    /// `removingManualSections`; a name that `previousState` doesn't contain, or that `code` still
+    /// contains, is an error.
     @available(iOS 13.0, macOS 10.15, watchOS 6.0, tvOS 13.0, *)
-    public static func validate(_ code: String) throws(SwiftSourceSigError) {
-        let parsed = try ParsedCode(code: code)
+    public static func signFile(
+        _ code: String,
+        previousState: String? = nil,
+        removingManualSections: Set<String> = [],
+        allowing: AllowedFailures = []
+    ) throws(SwiftSourceSigError) -> String {
+        let parsed = try ParsedCode(code: code, allowing: allowing)
+        try parsed.checkManualSectionNames(of: "the new code", allowing: allowing)
+        let saved: ParsedCode
+        if let previousState {
+            saved = try ParsedCode(code: previousState, allowing: allowing)
+            try saved.checkManualSectionNames(of: "the previous state", allowing: allowing)
+        } else {
+            saved = ParsedCode(sections: [])
+        }
+        try parsed.checkNoManualSectionIsLost(
+            from: saved, removing: removingManualSections, allowing: allowing)
+        return try parsed.signAndSynthesize(with: saved).toString()
+    }
+
+    /// Checks that generated sections are unmodified and that the file is well formed.
+    @available(iOS 13.0, macOS 10.15, watchOS 6.0, tvOS 13.0, *)
+    public static func validate(
+        _ code: String,
+        allowing: AllowedFailures = []
+    ) throws(SwiftSourceSigError) {
+        let parsed = try ParsedCode(code: code, allowing: allowing)
+        try parsed.checkManualSectionNames(of: "the file", allowing: allowing)
         for section in parsed.sections {
-           switch section {
-           case .generated(let codeHash, let code, let loc, _, _):
+            switch section {
+            case .generated(let codeHash, let code, let loc, _, _):
                 let digest = SHA512.hash(data: Data(code.utf8))
                 let hashStr = String(digest.map { String(format: "%02x", $0) }.joined().prefix(16))
                 if hashStr != codeHash {
                     throw SwiftSourceSigError(message: "Generated code hash mismatch. (Found '\(codeHash)' expected '\(hashStr)')", lineOfCodeStart: loc)
                 }
-            default:
+            case .unsignedGenerated(let code, _, _):
+                if !allowing.contains(.unsignedCode) {
+                    let first = code.split(separator: "\n").first ?? ""
+                    throw SwiftSourceSigError(message: "Code outside all sections: '\(first)'")
+                }
+            case .manualPlaceholder(let name):
+                if !allowing.contains(.unsignedCode) {
+                    throw SwiftSourceSigError(message: "Unfilled manual section placeholder '\(name)'")
+                }
+            case .manual:
                 break
             }
         }
@@ -77,7 +133,10 @@ struct ParsedCode {
         self.sections = sections
     }
     
-    init(code: String) throws(SwiftSourceSigError) {
+    init(
+        code: String,
+        allowing: SwiftSourceSig.AllowedFailures = []
+    ) throws(SwiftSourceSigError) {
         var code = code
         var lineNumberExtra = 0
         if code.hasPrefix(SwiftSourceSig.startingHeader) {
@@ -101,6 +160,16 @@ struct ParsedCode {
         let manualPlaceholderComment = "// @manual-section-placeholder "
         let manualPlaceholderBare = "@manual-section-placeholder "
 
+        let strict = !allowing.contains(.malformedMarkers)
+        // Also matches a marker whose name is missing or whose keyword is misspelled.
+        func looksLikeMarker(_ trimmed: String) -> Bool {
+            trimmed.hasPrefix("// @generated-section") || trimmed.hasPrefix("// @manual-section")
+                || trimmed.hasPrefix("@manual-section")
+        }
+        func malformed(_ message: String, _ loc: Int) -> SwiftSourceSigError {
+            SwiftSourceSigError(message: message, lineOfCodeStart: loc + lineNumberExtra)
+        }
+
         while i < lines.count {
             let line = lines[i]
             let trimmed = line.line.trimmingCharacters(in: .whitespaces)
@@ -111,19 +180,27 @@ struct ParsedCode {
                 i += 1
                 var codeLines: [String] = []
                 var endIndent: String = ""
+                var ended = false
                 while i < lines.count {
                     let l = lines[i]
                     let t = l.line.trimmingCharacters(in: .whitespaces)
                     if t.hasPrefix(generatedEnd) {
                         let endHash = String(t.dropFirst(generatedEnd.count)).trimmingCharacters(in: .whitespaces)
                         if endHash == hash {
+                            ended = true
                             endIndent = String(l.line.prefix(while: { $0.isWhitespace }))
                             i += 1
                             break
                         }
                     }
+                    if strict && looksLikeMarker(t) {
+                        throw malformed("Marker inside generated section '\(hash)': '\(t)'. Is the section's end marker missing?", l.loc)
+                    }
                     codeLines.append(l.line)
                     i += 1
+                }
+                if strict && !ended {
+                    throw malformed("Generated section '\(hash)' has no end marker", line.loc)
                 }
                 parsedSections.append(.generated(
                     codeHash: hash,
@@ -141,19 +218,27 @@ struct ParsedCode {
                 i += 1
                 var codeLines: [String] = []
                 var endIndent: String = ""
+                var ended = false
                 while i < lines.count {
                     let l = lines[i]
                     let t = l.line.trimmingCharacters(in: .whitespaces)
                     if t.hasPrefix(manualEnd) {
                         let endName = String(t.dropFirst(manualEnd.count)).trimmingCharacters(in: .whitespaces)
                         if endName == name {
+                            ended = true
                             endIndent = String(l.line.prefix(while: { $0.isWhitespace }))
                             i += 1
                             break
                         }
                     }
+                    if strict && looksLikeMarker(t) {
+                        throw malformed("Marker inside manual section '\(name)': '\(t)'. Is the section's end marker missing?", l.loc)
+                    }
                     codeLines.append(l.line)
                     i += 1
+                }
+                if strict && !ended {
+                    throw malformed("Manual section '\(name)' has no end marker", line.loc)
                 }
                 parsedSections.append(.manual(manualSectionName: name, code: codeLines.joined(separator: "\n"), startIndent: startIndent, endIndent: endIndent))
                 continue
@@ -180,6 +265,9 @@ struct ParsedCode {
                 if t.hasPrefix(generatedStart) || t.hasPrefix(manualStart) || t.hasPrefix(manualPlaceholderComment) || t.hasPrefix(manualPlaceholderBare) {
                     break
                 }
+                if strict && looksLikeMarker(t) {
+                    throw malformed("Stray, misspelled or unnamed marker: '\(t)'", l.loc)
+                }
                 codeLines.append(l.line)
                 i += 1
             }
@@ -201,6 +289,84 @@ struct ParsedCode {
         self.init(sections: parsedSections)
     }
     
+    /// The first manual section of each name.
+    private var manualSectionsByName: [String: Section] {
+        var result: [String: Section] = [:]
+        for section in sections {
+            if case .manual(let name, _, _, _) = section, result[name] == nil {
+                result[name] = section
+            }
+        }
+        return result
+    }
+
+    /// The names of manual sections and placeholders, in order.
+    private var manualSectionNames: [String] {
+        sections.compactMap {
+            switch $0 {
+            case .manual(let name, _, _, _), .manualPlaceholder(let name): name
+            case .generated, .unsignedGenerated: nil
+            }
+        }
+    }
+
+    func checkManualSectionNames(
+        of file: String,
+        allowing: SwiftSourceSig.AllowedFailures
+    ) throws(SwiftSourceSigError) {
+        guard !allowing.contains(.duplicateManualSections) else { return }
+        var seen: Set<String> = []
+        var duplicates: Set<String> = []
+        for name in manualSectionNames where !seen.insert(name).inserted {
+            duplicates.insert(name)
+        }
+        if !duplicates.isEmpty {
+            throw SwiftSourceSigError(message: "Duplicate manual sections in \(file): \(list(duplicates))")
+        }
+    }
+
+    func checkNoManualSectionIsLost(
+        from saved: ParsedCode,
+        removing: Set<String>,
+        allowing: SwiftSourceSig.AllowedFailures
+    ) throws(SwiftSourceSigError) {
+        let names = Set(manualSectionNames)
+        let savedSections = saved.manualSectionsByName
+        let savedNames = Set(savedSections.keys)
+
+        let unknown = removing.subtracting(savedNames)
+        if !unknown.isEmpty {
+            throw SwiftSourceSigError(message: "Can't remove manual sections that the previous state doesn't contain: \(list(unknown))")
+        }
+        let stillPresent = removing.intersection(names)
+        if !stillPresent.isEmpty {
+            throw SwiftSourceSigError(message: "Can't remove manual sections that the new code still contains: \(list(stillPresent))")
+        }
+        if !allowing.contains(.orphanedManualSections) {
+            let orphans = savedNames.subtracting(names).subtracting(removing)
+            if !orphans.isEmpty {
+                throw SwiftSourceSigError(message: "Signing would drop manual sections that the new code doesn't contain: \(list(orphans))")
+            }
+        }
+        if !allowing.contains(.replacedManualSections) {
+            var replaced: Set<String> = []
+            for section in sections {
+                if case .manual(let name, let code, _, _) = section,
+                    case .manual(_, let savedCode, _, _)? = savedSections[name], savedCode != code
+                {
+                    replaced.insert(name)
+                }
+            }
+            if !replaced.isEmpty {
+                throw SwiftSourceSigError(message: "Signing would replace the content of manual sections: \(list(replaced))")
+            }
+        }
+    }
+
+    private func list(_ names: Set<String>) -> String {
+        names.sorted().map { "'\($0)'" }.joined(separator: ", ")
+    }
+
     func toString() throws(SwiftSourceSigError) -> String {
         var render = ""
         if sections.contains(where: {
@@ -252,6 +418,7 @@ struct ParsedCode {
 
     @available(iOS 13.0, macOS 10.15, watchOS 6.0, tvOS 13.0, *)
     func signAndSynthesize(with saved: ParsedCode) -> ParsedCode {
+        let savedManualSections = saved.manualSectionsByName
         var result: [Section] = []
         for section in sections {
             switch section {
@@ -260,10 +427,7 @@ struct ParsedCode {
                 let hashStr = String(digest.map { String(format: "%02x", $0) }.joined().prefix(16))
                 result.append(.generated(codeHash: hashStr, code: code, loc: -1, startIndent: startIndent, endIndent: endIndent))
             case .manualPlaceholder(let name):
-                guard let savedSection = saved.sections.first(where: {
-                    if case .manual(let n, _, _, _) = $0 { return n == name }
-                    return false
-                }), case .manual(_, let code, let savedStartIndent, let savedEndIndent) = savedSection else {
+                guard let savedSection = savedManualSections[name], case .manual(_, let code, let savedStartIndent, let savedEndIndent) = savedSection else {
                     result.append(.manual(
                         manualSectionName: name,
                         code: "// Write your code here",

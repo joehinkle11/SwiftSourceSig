@@ -26,6 +26,27 @@
 **CLI:** `SwiftSourceSigLint validate /path/to/file.swift`  
 **Plugin:** Validates every Swift file whose path contains `"generated"`.
 
+## Failures
+
+Signing and validating throw rather than lose or ignore anything:
+
+| Failure | Allow it with |
+|---|---|
+| A previous manual section isn't in the new code | `.orphanedManualSections` |
+| Two manual sections have the same name | `.duplicateManualSections` |
+| The new code rewrites a manual section's content | `.replacedManualSections` |
+| A marker is missing, nested, stray, misspelled or unnamed | `.malformedMarkers` |
+| `validate` finds code outside sections, or an unfilled placeholder | `.unsignedCode` |
+
+```swift
+// Remove sections on purpose, by name:
+try SwiftSourceSig.signFile(code, previousState: prior, removingManualSections: ["old"])
+// Accept a kind of failure:
+try SwiftSourceSig.signFile(code, previousState: prior, allowing: [.orphanedManualSections])
+```
+
+`allowing: .all` accepts all of them. Modified generated code always fails validation.
+
 ## Format (short)
 
 `// @generated-section-start <hash>` … code … `// @generated-section-end <hash>`  
